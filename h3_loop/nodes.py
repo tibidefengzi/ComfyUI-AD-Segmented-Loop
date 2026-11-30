@@ -247,7 +247,7 @@ def _round_audio(state, index):
 
 
 def _segment_video_source(state, index, entry):
-    """首帧与本段视频共用已选中的源范围；轨道静音只影响声音。"""
+    """首帧、本段视频与源视频共用已选中的源范围。"""
     priority = _priority_of_kind(state, "video")
     if priority:
         source = priority[index % len(priority)]
@@ -262,13 +262,13 @@ def _segment_video_source(state, index, entry):
     return {**selected, "muted": bool(entry.get("video_audio_muted"))} if selected else None
 
 
-def _round_video(source):
+def _round_video(source, *, normalize=True):
     if source is None:
         return None
     start, end = float(source["src_in"]), float(source["src_out"])
     if end <= start:
         raise ValueError("本段视频的起止范围无效")
-    return assets.load_video_object(source, start_time=start, duration=end-start)
+    return assets.load_video_object(source, start_time=start, duration=end-start, normalize=normalize)
 
 def _stack_image_sources(sources):
     return assets.cached_media("aligned-image-batch", sources, [], lambda: _stack_image_sources_uncached(sources))
@@ -1388,11 +1388,14 @@ def _original_audio(entry, state=None, index=0):
     return _video_original_audio(entry, None)
 
 
-def _source_video(source, state):
-    from .timeline import retained_source_range
-    retained = source.get("retained_range") or retained_source_range(state, source.get("id"))
-    first, duration = (retained[0], retained[1] - retained[0]) if retained else (0.0, 0.0)
-    return assets.load_video_object(_original_source(source), start_time=first, duration=duration, normalize=False)
+def _source_video(source, entry):
+    if source is None:
+        return None
+    # 分段范围来自本段视频，素材记录补回指向原文件的元数据。
+    material = entry.get("source_video") or {}
+    if (material.get("origin"), material.get("file")) == (source["origin"], source["file"]):
+        source = {**material, **source}
+    return _round_video(_original_source(source), normalize=False)
 
 
 class AidenH3Segment:
@@ -1678,7 +1681,6 @@ class AidenH3Segment:
                    "color_match_mode": ("chain" if color_match_chain else
                                         ("follow" if color_match_blend > 0 else "off")),
                    **window}
-        source_video = _source_video(entry["source_video"], state) if (need(12) and entry.get("source_video")) else None
         original_audio = _original_audio(entry, state, index) if need(13) and not batch_source else None
         round_image = _round_image(state, index) if need(9) and not batch_source else None
         # 时间线音频必须按本段范围取样，不能每一轮重播整条原音频。
@@ -1700,12 +1702,16 @@ class AidenH3Segment:
                 names = "、".join(sorted({item["file"] for item in missing_audio if item.get("file")})) or "音频素材"
                 seconds = sum(float(item.get("seconds") or 0) for item in missing_audio)
                 raise ValueError(f"第 {int(index) + 1} 段本段音频缺失：{names}，缺少约 {int(round(seconds * 1000))} 毫秒；请补回素材或调整分段后再生成")
-        segment_source = (entry.get("video_source") if batch_source else _segment_video_source(state, index, entry)) if need(2) or need(11) or need(extra_slot) else None
+        segment_source = None
+        if need(2) or need(11) or need(12) or need(extra_slot):
+            segment_source = entry.get("video_source") if batch_source else _segment_video_source(state, index, entry)
         first_frame = (assets.video_first_frame(segment_source, float(segment_source["src_in"]), float(segment_source["src_out"]))
                        if need(2) and segment_source is not None else None)
-        round_video = (_round_video(segment_source) if not batch_source else
-                       assets.load_video_object(_original_source(batch_source), normalize=False) if batch_source["kind"] == "video" else None) if need(11) else None
         if batch_source:
+            batch_video = (assets.load_video_object(_original_source(batch_source), normalize=False)
+                           if batch_source["kind"] == "video" and (need(11) or need(12)) else None)
+            round_video = batch_video if need(11) else None
+            source_video = batch_video if need(12) else None
             if batch_source["kind"] == "image" and need(9):
                 round_image = assets.load_image_tensor(batch_source, normalize=False)
             if (need(10) or need(13)) and (batch_source["kind"] == "audio" or batch_source["kind"] == "video" and assets.has_audio_stream(assets.resolve_source(batch_source))):
@@ -1714,6 +1720,9 @@ class AidenH3Segment:
                 raw_audio = {"waveform": torch.from_numpy(wave).unsqueeze(0), "sample_rate": rate}
                 if need(10): round_audio = raw_audio
                 if need(13) and batch_source["kind"] in {"audio", "video"}: original_audio = raw_audio
+        else:
+            round_video = _round_video(segment_source) if need(11) else None
+            source_video = _source_video(segment_source, entry) if need(12) else None
         try:
             from .prompts import select_prompt
             try:
